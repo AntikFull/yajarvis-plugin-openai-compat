@@ -1,0 +1,22 @@
+[package]
+name = "yajarvis-plugin-openai-compat"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Universal OpenAI-compatible LLM provider plugin for YaJarvis (9router, OpenRouter, Ollama, DeepSeek, llama.cpp, vLLM, LM Studio)"
+
+[[bin]]
+name = "openai-compat"
+path = "src/main.rs"
+
+[dependencies]
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", package = "jarvis-plugin-sdk", features = ["process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
