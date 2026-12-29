@@ -1,4 +1,5 @@
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -85,6 +86,8 @@ impl Config {
 
 struct OpenAiCompatPlugin {
     cfg: Arc<RwLock<Config>>,
+    selected_model: Arc<RwLock<String>>,
+    data_dir: PathBuf,
     client: reqwest::Client,
 }
 
@@ -92,11 +95,19 @@ impl OpenAiCompatPlugin {
     fn new(settings: &Map<String, Value>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(28))
-            .user_agent("yajarvis-openai-compat/1.0.0")
+            .user_agent("yajarvis-openai-compat/1.1.0")
             .build()
             .map_err(|e| format!("HTTP client init failed: {e}"))?;
+        let data_dir = PathBuf::from("data");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let saved_model = std::fs::read_to_string(data_dir.join("selected_model.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         Ok(Self {
             cfg: Arc::new(RwLock::new(Config::from_settings(settings))),
+            selected_model: Arc::new(RwLock::new(saved_model)),
+            data_dir,
             client,
         })
     }
@@ -107,6 +118,25 @@ impl OpenAiCompatPlugin {
             .map(|c| c.clone())
             .unwrap_or_else(|_| Config::from_settings(&Map::new()))
     }
+
+    fn read_selected_model(&self) -> String {
+        self.selected_model
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn save_models_cache(data_dir: &PathBuf, models: &[String]) {
+    let _ = std::fs::create_dir_all(data_dir);
+    if let Ok(raw) = serde_json::to_string_pretty(models) {
+        let _ = std::fs::write(data_dir.join("models.json"), raw);
+    }
+}
+
+fn save_selected_model(data_dir: &PathBuf, model: &str) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(data_dir.join("selected_model.txt"), model.trim());
 }
 
 fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
@@ -115,8 +145,6 @@ fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
     };
     arr.iter()
         .filter_map(|t| {
-            // YaJarvis passes flat {"type":"function","name":...,"description":...,"parameters":...}
-            // OpenAI Chat Completions expects {"type":"function","function":{...}}
             if let Some(f) = t.get("function").filter(|v| v.is_object()) {
                 return Some(json!({ "type": "function", "function": f }));
             }
@@ -215,7 +243,11 @@ fn extract_response(body: &Value) -> Result<Value, String> {
     }
 }
 
-async fn fetch_models(client: &reqwest::Client, cfg: &Config) -> Result<Vec<String>, String> {
+async fn fetch_models(
+    client: &reqwest::Client,
+    cfg: &Config,
+    data_dir: &PathBuf,
+) -> Result<Vec<String>, String> {
     if cfg.base_url.is_empty() {
         return Err("?? ????? Base URL ? ?????????? ???????.".into());
     }
@@ -240,7 +272,7 @@ async fn fetch_models(client: &reqwest::Client, cfg: &Config) -> Result<Vec<Stri
     }
     let body: Value = serde_json::from_str(&text)
         .map_err(|e| format!("???????????? JSON ?? /models: {e}"))?;
-    let models = body
+    let mut models: Vec<String> = body
         .get("data")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -249,12 +281,18 @@ async fn fetch_models(client: &reqwest::Client, cfg: &Config) -> Result<Vec<Stri
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    if !models.is_empty() {
+        save_models_cache(data_dir, &models);
+    }
     Ok(models)
 }
 
 async fn handle_chat(
     client: &reqwest::Client,
     cfg: &Config,
+    selected_model: &str,
     params: &Value,
 ) -> Result<Value, String> {
     if cfg.base_url.is_empty() {
@@ -265,9 +303,16 @@ async fn handle_chat(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = selected_model.trim();
+            if s.is_empty() { None } else { Some(s) }
+        })
         .unwrap_or(cfg.model.as_str());
     if model.is_empty() {
-        return Err("?? ?????? ?????? (?? ? ???????, ?? ? ?????????? ???????).".into());
+        return Err(
+            "?? ?????? ??????. ??????? ?? ? ?????????? ??? ??????? ????????? ? ??????? ???????."
+                .into(),
+        );
     }
 
     let messages = normalize_messages(params.get("messages"), &cfg.system_prompt);
@@ -321,16 +366,26 @@ impl Plugin for OpenAiCompatPlugin {
     fn request(&self, method: &str, params: Value) -> Response<'_> {
         let method = method.to_owned();
         let cfg = self.read_cfg();
+        let selected_arc = self.selected_model.clone();
+        let selected = self.read_selected_model();
+        let data_dir = self.data_dir.clone();
         let client = self.client.clone();
 
         Box::pin(async move {
             match method.as_str() {
-                "llm.chat" => handle_chat(&client, &cfg, &params).await,
+                "llm.chat" => handle_chat(&client, &cfg, &selected, &params).await,
                 "panel.action" => {
                     let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+                    let step = params.get("step").and_then(Value::as_str).unwrap_or("");
+                    let value = params.get("value").and_then(Value::as_str).unwrap_or("").trim();
                     match action {
-                        "check-connection" => match fetch_models(&client, &cfg).await {
+                        "check-connection" => match fetch_models(&client, &cfg, &data_dir).await {
                             Ok(models) => {
+                                let active = if !selected.is_empty() {
+                                    selected.as_str()
+                                } else {
+                                    cfg.model.as_str()
+                                };
                                 let preview = if models.is_empty() {
                                     "?????? ??????? ????".to_string()
                                 } else {
@@ -339,12 +394,37 @@ impl Plugin for OpenAiCompatPlugin {
                                     format!("{} ??. ({})", models.len(), sample.join(", "))
                                 };
                                 Ok(json!({
-                                    "message": format!("??????????? ???????! ??????: {preview}")
+                                    "message": format!("??????????? ???????! ???????? ??????: {}. ????????: {preview}", if active.is_empty() { "?? ???????" } else { active })
                                 }))
                             }
                             Err(e) => Err(e),
                         },
-                        "list-models" => match fetch_models(&client, &cfg).await {
+                        "refresh-models" => {
+                            if step == "pick_model" && !value.is_empty() {
+                                if let Ok(mut guard) = selected_arc.write() {
+                                    *guard = value.to_string();
+                                }
+                                save_selected_model(&data_dir, value);
+                                return Ok(json!({
+                                    "message": format!("?????? ????????? ? ?????????: {value}")
+                                }));
+                            }
+                            match fetch_models(&client, &cfg, &data_dir).await {
+                                Ok(models) if models.is_empty() => {
+                                    Ok(json!({ "message": "?????? ?? ?????? ?? ????? ??????." }))
+                                }
+                                Ok(models) => Ok(json!({
+                                    "prompt": {
+                                        "step": "pick_model",
+                                        "type": "select",
+                                        "label": format!("???????? ?????? (?????????: {} ??.)", models.len()),
+                                        "options": models
+                                    }
+                                })),
+                                Err(e) => Err(e),
+                            }
+                        }
+                        "list-models" => match fetch_models(&client, &cfg, &data_dir).await {
                             Ok(models) => {
                                 if models.is_empty() {
                                     Ok(json!({ "message": "?????? ?? ?????? ?????? ???????." }))
@@ -357,7 +437,7 @@ impl Plugin for OpenAiCompatPlugin {
                                         String::new()
                                     };
                                     Ok(json!({
-                                        "message": format!("????????? ?????? ({}): {}{}", models.len(), shown.join(", "), suffix)
+                                        "message": format!("?????????? ?????? ({}): {}{}", models.len(), shown.join(", "), suffix)
                                     }))
                                 }
                             }
